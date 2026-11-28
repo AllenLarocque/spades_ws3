@@ -98,6 +98,9 @@ skip_if_no_sim <- function() {
   suppressPackageStartupMessages({ library(reticulate); library(terra); library(dplyr) })
 }
 
+## The validated working directory the module keeps in `mod` (readable outside events this way)
+resolvedWorkingDir <- function(sim) sim@.xData$.modObjs$spades_ws3$workingDirResolved
+
 filesUnder <- function(path) {
   f <- list.files(path, recursive = TRUE, full.names = TRUE)
   stats::setNames(tools::md5sum(f), f)
@@ -133,7 +136,7 @@ test_that("with workingPath, every working raster is written there and inputPath
   before <- filesUnder(paths$inputPath)
   work <- file.path(paths$outputPath, "ws3work")
   sim <- initEvents(ws3Sim(paths, workingPath = work))
-  expect_identical(sim$.mods$spades_ws3$ws3WorkingDir(sim), work)
+  expect_identical(resolvedWorkingDir(sim), work)
   expect_identical(py$ws3_working_dir, work)
   expect_identical(py$dat_path, SpaDES.core::inputPath(sim))   # original inputs still read from inputPath
   expect_true(file.exists(file.path(work, bn, "inventory_init.tif")))
@@ -301,7 +304,7 @@ test_that("a workingPath with '~' is expanded once and R and Python get the same
   withr::local_envvar(HOME = home)
   sim <- initEvents(ws3Sim(paths, workingPath = "~/ws3work"))
   expected <- file.path(home, "ws3work")
-  expect_identical(sim$.mods$spades_ws3$ws3WorkingDir(sim), expected)
+  expect_identical(resolvedWorkingDir(sim), expected)
   expect_identical(py$ws3_working_dir, expected)
   expect_true(file.exists(file.path(expected, bn, "inventory_2015.tif")))
 })
@@ -322,4 +325,38 @@ test_that("clean-up does not treat characters in the working path as wildcards",
   initEvents(ws3Sim(paths, workingPath = work))
   expect_true(all(file.exists(otherFiles)))
   expect_false(file.exists(stale))                           # its own stale files are still cleaned
+})
+
+## Fix round 2 regressions
+
+test_that("a workingPath with '..' after a missing directory cannot reach the inputs (reviewer's probe)", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  py <- mockPython()
+  paths <- setupProjectDirs()
+  before <- filesUnder(paths$inputPath)
+  probe <- file.path(dirname(paths$inputPath), "missing", "..", basename(paths$inputPath))
+  expect_error(initEvents(ws3Sim(paths, workingPath = probe)), "'\\.\\.'")
+  expect_false(dir.exists(file.path(dirname(paths$inputPath), "missing")))  # nothing created
+  expect_identical(filesUnder(paths$inputPath), before)
+  expect_false(file.exists(file.path(paths$inputPath, bn, "inventory_2015.tif")))
+  expect_identical(py$nBuilt, 0L)
+  # once 'missing' exists, the OS resolves the '..' and the containment check refuses it
+  dir.create(file.path(dirname(paths$inputPath), "missing"))
+  expect_error(initEvents(ws3Sim(paths, workingPath = probe)), "inside inputPath")
+  expect_identical(filesUnder(paths$inputPath), before)
+  expect_identical(py$nBuilt, 0L)
+})
+
+test_that("'..' through existing directories is resolved, and R and Python share one validated path", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  py <- mockPython()
+  paths <- setupProjectDirs()
+  sim <- initEvents(ws3Sim(paths, workingPath = file.path(paths$outputPath, "..", "outputs", "ws3work")))
+  expected <- file.path(paths$outputPath, "ws3work")
+  expect_identical(resolvedWorkingDir(sim), expected)
+  expect_identical(py$ws3_working_dir, expected)
+  sim <- SpaDES.core::spades(sim, debug = FALSE)
+  expect_true(file.exists(file.path(expected, bn, "projected_harvest_2016.tif")))
 })

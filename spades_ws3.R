@@ -110,10 +110,13 @@ Init <- function(sim) {
 }
 
 ## Directory holding the working rasters (inventory_<year>.tif, projected_harvest_<year>.tif,
-## applied_harvest_<year>.tif), one subdirectory per basename. A workingPath is resolved to an
-## absolute path (tilde expanded, symlinks resolved) so R and Python use the same string.
+## applied_harvest_<year>.tif), one subdirectory per basename. A workingPath is resolved and
+## validated once, by prepareWorkingDir(); every later R and Python use takes that same string.
 ws3WorkingDir <- function(sim) {
-  if (is.na(P(sim)$workingPath)) file.path(inputPath(sim), P(sim)$tif.path) else resolvePath(P(sim)$workingPath)
+  if (is.na(P(sim)$workingPath)) return(file.path(inputPath(sim), P(sim)$tif.path))
+  if (is.null(mod$workingDirResolved))
+    stop("spades_ws3: the working directory has not been prepared (prepareWorkingDir())")
+  mod$workingDirResolved
 }
 
 ## The raster directory Python uses: by default '<dat_path>/tif', as spadesws3_params.py has it.
@@ -122,9 +125,12 @@ ws3PythonTifDir <- function(sim) {
   if (is.na(P(sim)$workingPath)) paste0(inputPath(sim), "/tif") else ws3WorkingDir(sim)
 }
 
-## Absolute path with '~' expanded and symlinks resolved, also for a path not created yet
-## (its deepest existing ancestor is resolved and the rest appended).
+## Absolute path with '~' expanded and symlinks resolved, also for a path not created yet: its
+## deepest existing ancestor is resolved by the OS and the missing components are appended.
+## A '..' among the missing components is refused (where it leads is only known once the
+## directories exist); '.' components there are dropped.
 resolvePath <- function(path) {
+  orig <- path
   path <- path.expand(path)
   if (!grepl("^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)", path)) path <- file.path(getwd(), path)
   rest <- character(0)
@@ -132,22 +138,43 @@ resolvePath <- function(path) {
     rest <- c(basename(path), rest)
     path <- dirname(path)
   }
-  path <- normalizePath(path, winslash = "/", mustWork = FALSE)
+  if (".." %in% rest)
+    stop("spades_ws3: workingPath (", orig, ") has '..' after a directory that does not exist; ",
+         "give a path without '..' or create its directories first")
+  rest <- setdiff(rest, c(".", ""))
+  path <- normalizePath(path, winslash = "/", mustWork = TRUE)
   if (length(rest)) path <- do.call(file.path, as.list(c(path, rest)))
   path
 }
 
-## A workingPath must not be, or lie inside, inputPath(sim) (directly or via symlinks): clean-up
-## deletes generated rasters there, and inputs may be shared with other projects or replicates.
-checkWorkingDir <- function(sim) {
-  if (is.na(P(sim)$workingPath)) return(invisible(NULL))
-  inp <- resolvePath(inputPath(sim))
-  dirs <- c(ws3WorkingDir(sim), vapply(file.path(ws3WorkingDir(sim), P(sim)$basenames), resolvePath, ""))
+## Stops if any of `dirs` is, or lies inside, `inp` (all resolved absolute paths).
+stopIfInsideInputs <- function(sim, dirs, inp) {
   inside <- dirs == inp | startsWith(dirs, paste0(sub("/+$", "", inp), "/"))
   if (any(inside))
     stop("spades_ws3: workingPath (", P(sim)$workingPath, ") resolves to ", dirs[inside][1],
          ", which is inside inputPath(sim) (", inp, "). Use a directory outside the inputs, ",
          "e.g. file.path(outputPath(sim), 'ws3work'), or NA for the input folder itself.")
+  invisible(NULL)
+}
+
+## With a workingPath: resolve it; refuse it if it is, or lies inside, inputPath(sim) (directly
+## or via symlinks: clean-up deletes generated rasters there, and inputs may be shared with other
+## projects or replicates); create it; keep the one validated absolute path in
+## mod$workingDirResolved for every later R and Python use. Runs before any clean-up or copy.
+## The check runs before the directory is created, so nothing is created inside the inputs, and
+## again on the OS-resolved path afterwards, with each existing basename subdirectory.
+prepareWorkingDir <- function(sim) {
+  mod$workingDirResolved <- NULL
+  if (is.na(P(sim)$workingPath)) return(invisible(NULL))
+  inp <- normalizePath(inputPath(sim), winslash = "/", mustWork = TRUE)
+  dir <- resolvePath(P(sim)$workingPath)
+  stopIfInsideInputs(sim, dir, inp)
+  dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+  dir <- normalizePath(dir, winslash = "/", mustWork = TRUE)
+  bnDirs <- file.path(dir, P(sim)$basenames)
+  bnDirs <- normalizePath(bnDirs[file.exists(bnDirs)], winslash = "/", mustWork = TRUE)
+  stopIfInsideInputs(sim, c(dir, bnDirs), inp)
+  mod$workingDirResolved <- dir
   invisible(NULL)
 }
 
@@ -166,7 +193,7 @@ stageInitialInventory <- function(sim) {
 }
 
 buildForestModel <- function(sim) {
-  checkWorkingDir(sim)  # before anything is deleted or copied
+  prepareWorkingDir(sim)  # before anything is deleted or copied
     # Clean up any generated tif files from previous runs. This ensures that you have a clean slate each run:
   cleanupGeneratedTifs(sim)
   stageInitialInventory(sim)
