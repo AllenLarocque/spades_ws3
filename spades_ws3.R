@@ -18,6 +18,9 @@ defineModule(sim, list(
     defineParameter("basenames", "character", NA, NA, NA, "MU baseneames to load"),
     defineParameter("enable.debugpy", "logical", FALSE, NA, NA, "enable debugpy"),
     defineParameter("horizon", "numeric", 10L, NA, NA, "ws3 simulation horizon (periods)"),
+    defineParameter("period_length", "numeric", 10L, 1, NA,
+                    paste("ws3 planning period length (years). Distinct from the step of the input yield",
+                          "tables' columns (X0, X10, ...), which stays 10")),
     defineParameter("planning_period_freq", "numeric", 1L, NA, NA, "Gap between WS3 planning events"),
     defineParameter("base.year", "numeric", 2015L, NA, NA, "ws3 simulation base year"),
     defineParameter("scheduler.mode", "character", "optimize", NA, NA, "Switch between 'optimize' and 'areacontrol' harvest scheduler modes"),
@@ -214,6 +217,7 @@ buildForestModel <- function(sim) {
   py$basenames <- P(sim)$basenames
   py$base_year <- P(sim)$base.year                       # This will override spadesws3_params.py defaults
   py$horizon <- P(sim)$horizon                           # This will override spadesws3_params.py defaults
+  py$period_length <- P(sim)$period_length               # This will override spadesws3_params.py defaults
   py$planning_period_freq<-P(sim)$planning_period_freq   # This will override spadesws3_params.py defaults
   py$save_fm <- P(sim)$saveFM                            # This will override spadesws3_params.py defaults
 

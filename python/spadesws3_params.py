@@ -59,7 +59,12 @@ obj_mode = 'min_harea'     # 'max_harea'
 if 'horizon' not in globals() or horizon is None:
     horizon = 10
 horizon = int(horizon)
-period_length = 10
+# period_length (years per planning period) comes from the spades_ws3 'period_length' parameter,
+# set by R as py$period_length
+if 'period_length' not in globals() or period_length is None:
+    period_length = 10
+period_length = int(period_length)
+# step of the input yield tables' columns (X0, X10, ...): a property of the data, not the planning period
 yields_period_length = 10
 yields_x_unit = 'years'
 time_step = 1
