@@ -203,7 +203,14 @@ def simulate_harvest(fm, basenames, year,
                      verbose=False,
                      mgmt_unit_theme=None,
                      workers=1,
-                     save_fm=None):
+                     save_fm=None,
+                     tif_dir=None):
+    # tif_dir: this simulation's raster directory (R passes it on every call). Without it, the
+    # module-level tif_path, which the last spadesws3_params.py run in this session set.
+    if tif_dir is not None:
+        tif_path = lambda bn: '%s/%s' % (tif_dir, bn)
+    else:
+        tif_path = globals()['tif_path']
     # Check module-level save_fm (set by R via py$save_fm), then use parameter if provided
     try:
         import sys

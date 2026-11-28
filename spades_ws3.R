@@ -110,9 +110,45 @@ Init <- function(sim) {
 }
 
 ## Directory holding the working rasters (inventory_<year>.tif, projected_harvest_<year>.tif,
-## applied_harvest_<year>.tif), one subdirectory per basename.
+## applied_harvest_<year>.tif), one subdirectory per basename. A workingPath is resolved to an
+## absolute path (tilde expanded, symlinks resolved) so R and Python use the same string.
 ws3WorkingDir <- function(sim) {
-  if (is.na(P(sim)$workingPath)) file.path(inputPath(sim), P(sim)$tif.path) else P(sim)$workingPath
+  if (is.na(P(sim)$workingPath)) file.path(inputPath(sim), P(sim)$tif.path) else resolvePath(P(sim)$workingPath)
+}
+
+## The raster directory Python uses: by default '<dat_path>/tif', as spadesws3_params.py has it.
+## Passed to every simulate_harvest() call, so simulations sharing one Python session keep their own.
+ws3PythonTifDir <- function(sim) {
+  if (is.na(P(sim)$workingPath)) paste0(inputPath(sim), "/tif") else ws3WorkingDir(sim)
+}
+
+## Absolute path with '~' expanded and symlinks resolved, also for a path not created yet
+## (its deepest existing ancestor is resolved and the rest appended).
+resolvePath <- function(path) {
+  path <- path.expand(path)
+  if (!grepl("^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)", path)) path <- file.path(getwd(), path)
+  rest <- character(0)
+  while (!file.exists(path) && dirname(path) != path) {
+    rest <- c(basename(path), rest)
+    path <- dirname(path)
+  }
+  path <- normalizePath(path, winslash = "/", mustWork = FALSE)
+  if (length(rest)) path <- do.call(file.path, as.list(c(path, rest)))
+  path
+}
+
+## A workingPath must not be, or lie inside, inputPath(sim) (directly or via symlinks): clean-up
+## deletes generated rasters there, and inputs may be shared with other projects or replicates.
+checkWorkingDir <- function(sim) {
+  if (is.na(P(sim)$workingPath)) return(invisible(NULL))
+  inp <- resolvePath(inputPath(sim))
+  dirs <- c(ws3WorkingDir(sim), vapply(file.path(ws3WorkingDir(sim), P(sim)$basenames), resolvePath, ""))
+  inside <- dirs == inp | startsWith(dirs, paste0(sub("/+$", "", inp), "/"))
+  if (any(inside))
+    stop("spades_ws3: workingPath (", P(sim)$workingPath, ") resolves to ", dirs[inside][1],
+         ", which is inside inputPath(sim) (", inp, "). Use a directory outside the inputs, ",
+         "e.g. file.path(outputPath(sim), 'ws3work'), or NA for the input folder itself.")
+  invisible(NULL)
 }
 
 ## With a workingPath, copy each basename's inventory_init.tif from the input folder, where ws3
@@ -130,6 +166,7 @@ stageInitialInventory <- function(sim) {
 }
 
 buildForestModel <- function(sim) {
+  checkWorkingDir(sim)  # before anything is deleted or copied
     # Clean up any generated tif files from previous runs. This ensures that you have a clean slate each run:
   cleanupGeneratedTifs(sim)
   stageInitialInventory(sim)
@@ -149,7 +186,8 @@ buildForestModel <- function(sim) {
 
   # Write other variables:
   py$dat_path<-inputPath(sim)   # data path for python code is the SpaDES /input directory
-  # working rasters: NULL keeps spadesws3_params.py's '<dat_path>/tif'
+  # working rasters: NULL keeps spadesws3_params.py's '<dat_path>/tif'. Harvest calls pass
+  # ws3PythonTifDir(sim) explicitly; this global only serves the bootstrap below.
   py$ws3_working_dir <- if (is.na(P(sim)$workingPath)) NULL else ws3WorkingDir(sim)
   py$output_path <- outputPath(sim)  # output path for saving fm checkpoints
   py$enable_debugpy <- P(sim)$enable.debugpy
@@ -221,7 +259,7 @@ applyAnnualHarvestSlice <- function(sim, year, invFiles, planningYear) {
                               elapsed = year - mod$planYear)
     terra::writeRaster(res$inventory, invFiles[[bn]], filetype = "GTiff", overwrite = TRUE, datatype = "INT4S")
     # What was actually harvested (planned minus skipped), for modules that report realised harvest
-    terra::writeRaster(res$applied_mask, sub("projected_harvest_", "applied_harvest_", harvestFile),
+    terra::writeRaster(res$applied_mask, file.path(ws3WorkingDir(sim), bn, paste0("applied_harvest_", year, ".tif")),
                        filetype = "GTiff", overwrite = TRUE, datatype = "INT1U")
     sim$harvestTimingStats <- rbind(sim$harvestTimingStats,
                                     data.table::data.table(year = year, basename = bn,
@@ -292,7 +330,8 @@ applyHarvest <- function(sim) {
                       verbose = P(sim)$verbose,
                       mgmt_unit_theme = P(sim)$mgmt.unit.theme,
                       workers = P(sim)$workers,
-                      save_fm = P(sim)$saveFM)
+                      save_fm = P(sim)$saveFM,
+                      tif_dir = ws3PythonTifDir(sim))  # this simulation's rasters, not the session's last
 
   if (annual) sim <- applyAnnualHarvestSlice(sim, year, invFiles, planningYear)
 
@@ -319,10 +358,11 @@ cleanupGeneratedTifs <- function(sim) {
     tif_dir <- file.path(ws3WorkingDir(sim), bn)
 
     if (dir.exists(tif_dir)) {
-      # Find all files matching the patterns
+      # Find all files matching the patterns: match file names only, so characters in the
+      # directory path are never treated as wildcards
+      entries <- list.files(tif_dir, all.files = FALSE)
       for (pattern in patterns) {
-        # Use Sys.glob to find matching files
-        matching_files <- Sys.glob(file.path(tif_dir, pattern))
+        matching_files <- file.path(tif_dir, entries[grepl(utils::glob2rx(pattern), entries)])
 
         # Filter out inventory_init.tif (should be in datalad repo)
         if (pattern == "inventory_*.tif") {
@@ -334,7 +374,7 @@ cleanupGeneratedTifs <- function(sim) {
         if (length(matching_files) > 0) {
           message("Cleaning up ", length(matching_files), " file(s) matching '", pattern,
                   "' in ", tif_dir)
-          unlink(matching_files)
+          unlink(matching_files, expand = FALSE)
         }
       }
     } else {

@@ -29,10 +29,10 @@ mockPython <- function(env = parent.frame()) {
   py_run_file <- function(file, ...) {
     py$paramsRun <- TRUE
     py$period_length <- 10
-    # as spadesws3_params.py: tif_path(bn) is '<tif_dir>/<bn>'
-    tifDir <- if (is.null(py$ws3_working_dir)) file.path(py$dat_path, "tif") else py$ws3_working_dir
-    py$tif_dir <- tifDir
+    # as spadesws3_params.py: a session-wide tif_dir, read when a function runs
+    py$tif_dir <- if (is.null(py$ws3_working_dir)) file.path(py$dat_path, "tif") else py$ws3_working_dir
     py$bootstrap_forestmodel_kwargs <- function() {
+      tifDir <- py$tif_dir
       for (b in py$basenames)   # ws3 bootstrap_areas(): inventory_init.tif -> inventory_<base_year>.tif
         file.copy(file.path(tifDir, b, "inventory_init.tif"),
                   file.path(tifDir, b, paste0("inventory_", py$base_year, ".tif")), overwrite = TRUE)
@@ -40,8 +40,9 @@ mockPython <- function(env = parent.frame()) {
       fm <- new.env(); fm$isForestModel <- TRUE
       fm
     }
-    py$simulate_harvest <- function(fm, basenames, year, planning_period_freq, ...) {
+    py$simulate_harvest <- function(fm, basenames, year, planning_period_freq, ..., tif_dir = NULL) {
       stopifnot(isTRUE(fm$isForestModel))
+      tifDir <- if (is.null(tif_dir)) py$tif_dir else tif_dir
       if ((year - py$base_year) %% planning_period_freq != 0) return(invisible(NULL))
       for (b in basenames) {   # SDA: rewrites this year's inventory, one harvest raster per year
         inv <- file.path(tifDir, b, paste0("inventory_", year, ".tif"))
@@ -65,7 +66,7 @@ mockPython <- function(env = parent.frame()) {
 
 ## A project folder with one management unit: inputs/tif/<bn>/inventory_init.tif
 setupProjectDirs <- function(env = parent.frame()) {
-  d <- withr::local_tempdir(.local_envir = env)
+  d <- normalizePath(withr::local_tempdir(.local_envir = env))
   paths <- list(modulePath = file.path(d, "modules"), inputPath = file.path(d, "inputs"),
                 outputPath = file.path(d, "outputs"), cachePath = file.path(d, "cache"))
   lapply(paths, dir.create, recursive = TRUE, showWarnings = FALSE)
@@ -207,4 +208,118 @@ test_that("spadesws3_params.py puts tif_path under ws3_working_dir when R sets i
   expect_identical(run(character(0)), "/in/tif/tsa1")
   expect_identical(run("ws3_working_dir = None"), "/in/tif/tsa1")
   expect_identical(run("ws3_working_dir = '/out/ws3work'"), "/out/ws3work/tsa1")
+})
+
+## Fix round 1 regressions
+
+test_that("two simulations in one session keep their own raster directories (interleaved inits)", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  py <- mockPython()
+  paths <- setupProjectDirs()
+  work <- file.path(paths$outputPath, "ws3work")
+  simA <- initEvents(ws3Sim(paths, workingPath = work))
+  simB <- initEvents(ws3Sim(paths))                    # resets the session-wide Python state
+  expect_null(py$ws3_working_dir)
+  before <- filesUnder(paths$inputPath)
+  simA <- SpaDES.core::spades(simA, debug = FALSE)
+  expect_identical(filesUnder(paths$inputPath), before)   # A never touched B's (input) folder
+  expect_true(all(file.exists(file.path(work, bn, c("projected_harvest_2015.tif",
+                                                    "projected_harvest_2016.tif")))))
+  expect_false(file.exists(file.path(paths$inputPath, "tif", bn, "projected_harvest_2015.tif")))
+  simB <- SpaDES.core::spades(simB, debug = FALSE)        # and B still uses the input folder
+  expect_true(file.exists(file.path(paths$inputPath, "tif", bn, "projected_harvest_2016.tif")))
+})
+
+test_that("simulate_harvest() in spadesws3_params.py uses the tif_dir it is given", {
+  py <- Sys.which("python3")
+  skip_if(!nzchar(py), "python3 not available")
+  f <- withr::local_tempfile(fileext = ".py")
+  writeLines(c(
+    "import sys, types",
+    "class _Any:",
+    "    def __getattr__(self, k): return _Any()",
+    "    def __call__(self, *a, **k): return _Any()",
+    "def _stub(name):",
+    "    m = types.ModuleType(name); m.__getattr__ = lambda k: _Any(); sys.modules[name] = m",
+    "for n in ['ws3', 'ws3.forest', 'ws3.spatial', 'ws3.common', 'numpy', 'pandas', 'geopandas',",
+    "          'matplotlib', 'matplotlib.pyplot', 'rasterio', 'rasterio.plot', 'seaborn', 'fiona',",
+    "          'folium', 'spadesws3']: _stub(n)",
+    "g = {'enable_debugpy': False, 'dat_path': '/in', 'basenames': [], 'ws3_working_dir': '/B'}",
+    sprintf("exec(open(%s).read(), g)", deparse(paramsFile)),
+    "seen = []",
+    "g['bootstrap_areas'] = lambda fm, bns, tp, *a, **k: seen.append(tp('tsa1'))",
+    "g['sda'] = lambda fm, bns, ts, tp, *a, **k: seen.append(tp('tsa1'))",
+    "g['schedule_harvest_optimize'] = lambda *a, **k: None",
+    "g['simulate_harvest'](_Any(), ['tsa1'], 2015, 1, tif_dir='/A')",
+    "g['simulate_harvest'](_Any(), ['tsa1'], 2015, 1)",
+    "print(' '.join(seen))"), f)
+  out <- system2(py, c("-I", f), stdout = TRUE)
+  expect_identical(out[length(out)], "/A/tsa1 /A/tsa1 /B/tsa1 /B/tsa1")
+})
+
+test_that("applied_harvest is named inside the basename directory, whatever the working path is called", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  mockPython()
+  paths <- setupProjectDirs()
+  work <- file.path(paths$outputPath, "projected_harvest_runs")
+  sim <- ws3Sim(paths, workingPath = work, harvestTiming = "annual", planning_period_freq = 10L)
+  sim <- SpaDES.core::spades(sim, debug = FALSE)
+  expect_true(all(file.exists(file.path(work, bn, c("applied_harvest_2015.tif", "applied_harvest_2016.tif")))))
+  expect_false(dir.exists(file.path(paths$outputPath, "applied_harvest_runs")))
+})
+
+test_that("a workingPath inside inputPath(sim) is refused before anything is deleted", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  py <- mockPython()
+  paths <- setupProjectDirs()
+  gen <- file.path(paths$inputPath, "tif", bn, c("inventory_2015.tif", "projected_harvest_2015.tif"))
+  file.copy(file.path(paths$inputPath, "tif", bn, "inventory_init.tif"), gen)
+  before <- filesUnder(paths$inputPath)
+  expect_error(initEvents(ws3Sim(paths, workingPath = file.path(paths$inputPath, "tif"))),
+               "inside inputPath")
+  expect_error(initEvents(ws3Sim(paths, workingPath = paths$inputPath)), "inside inputPath")
+  link <- file.path(paths$outputPath, "linkToInputs")       # a symlink into the inputs
+  file.symlink(file.path(paths$inputPath, "tif"), link)
+  expect_error(initEvents(ws3Sim(paths, workingPath = link)), "inside inputPath")
+  work <- file.path(paths$outputPath, "w2")                  # a basename directory linking into inputs
+  dir.create(work)
+  file.symlink(file.path(paths$inputPath, "tif", bn), file.path(work, bn))
+  expect_error(initEvents(ws3Sim(paths, workingPath = work)), "inside inputPath")
+  expect_identical(filesUnder(paths$inputPath), before)
+  expect_identical(py$nBuilt, 0L)
+})
+
+test_that("a workingPath with '~' is expanded once and R and Python get the same absolute path", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  py <- mockPython()
+  paths <- setupProjectDirs()
+  home <- normalizePath(withr::local_tempdir())
+  withr::local_envvar(HOME = home)
+  sim <- initEvents(ws3Sim(paths, workingPath = "~/ws3work"))
+  expected <- file.path(home, "ws3work")
+  expect_identical(sim$.mods$spades_ws3$ws3WorkingDir(sim), expected)
+  expect_identical(py$ws3_working_dir, expected)
+  expect_true(file.exists(file.path(expected, bn, "inventory_2015.tif")))
+})
+
+test_that("clean-up does not treat characters in the working path as wildcards", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  mockPython()
+  paths <- setupProjectDirs()
+  other <- file.path(paths$outputPath, "run1", bn)          # matched by the glob 'run[1]'
+  dir.create(other, recursive = TRUE)
+  otherFiles <- file.path(other, c("inventory_2015.tif", "projected_harvest_2015.tif"))
+  file.copy(file.path(paths$inputPath, "tif", bn, "inventory_init.tif"), otherFiles)
+  work <- file.path(paths$outputPath, "run[1]")
+  dir.create(file.path(work, bn), recursive = TRUE)
+  stale <- file.path(work, bn, "projected_harvest_2030.tif")
+  file.copy(otherFiles[1], stale)
+  initEvents(ws3Sim(paths, workingPath = work))
+  expect_true(all(file.exists(otherFiles)))
+  expect_false(file.exists(stale))                           # its own stale files are still cleaned
 })
