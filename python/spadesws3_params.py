@@ -72,7 +72,13 @@ clean_inv = False
 rasterize_inv = False
 gdb_path = lambda bn: '%s/gis/gdb/%s.gdb' % (dat_path, bn)
 shp_path = lambda bn: '%s/gis/shp/%s.shp' % (dat_path, bn)
-tif_path = lambda bn: '%s/tif/%s' % (dat_path, bn)
+# Working rasters (inventory_init.tif copy, inventory_<year>.tif, projected_harvest_<year>.tif):
+# R sets ws3_working_dir from the spades_ws3 'workingPath' parameter, or None for '<dat_path>/tif'
+if 'ws3_working_dir' not in globals() or ws3_working_dir is None:
+    tif_dir = '%s/tif' % dat_path
+else:
+    tif_dir = ws3_working_dir
+tif_path = lambda bn: '%s/%s' % (tif_dir, bn)
 shp_name = 'stands'
 age_col = 'age'
 theme_cols = ['theme0', 'theme1', 'theme2', 'theme3']

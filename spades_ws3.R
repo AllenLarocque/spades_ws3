@@ -24,6 +24,18 @@ defineModule(sim, list(
     defineParameter("target.scalefactors", "numeric", NULL, NA, NA, "Target areas scale factors.  Only applicable if using 'areacontrol' scheduler mode."),
     defineParameter("mask.area.thresh", "numeric", 0., NA, NA, "Mask area threshold (for aggregation of bootstrapped masks).  Only applicable if using 'areacontrol' scheduler mode."),
     defineParameter("tif.path", 'character', 'tif', NA, NA, desc = 'name of directory with tifs in inputs'),
+    defineParameter("workingPath", "character", NA_character_, NA, NA,
+                    paste("Directory for the rasters the module and ws3 generate (inventory_<year>.tif,",
+                          "projected_harvest_<year>.tif, applied_harvest_<year>.tif), one subdirectory per",
+                          "basename. NA (default): file.path(inputPath(sim), tif.path), next to the inputs.",
+                          "Set it (e.g. under outputPath(sim)) so replicates sharing an input folder do not",
+                          "overwrite each other: inventory_init.tif is then copied there from the input folder,",
+                          "and the input folder is not written to.")),
+    defineParameter("buildModelAt", "character", "init", NA, NA,
+                    paste("When the ws3 ForestModel (Python) is built and the working rasters are reset.",
+                          "'init' (default): in the init event. 'firstEvent': in a 'buildModel' event at",
+                          "start(sim), so a simList that has run only its init events (e.g. one copied for",
+                          "replicates) holds no Python object and has touched no files.")),
     defineParameter("yearOfFirstHarvest", 'numeric', start(sim), NA, NA, "year to schedule first harvest"),
     defineParameter(".plotInitialTime", "numeric", NA, NA, NA, "This describes the simulation time at which the first plot event should occur"),
     defineParameter(".plotInterval", "numeric", NA, NA, NA, "This describes the simulation time interval between plot events"),
@@ -59,10 +71,15 @@ doEvent.spades_ws3 = function(sim, eventTime, eventType) {
     eventType,
     init = {
       sim <- Init(sim)
+      if (identical(P(sim)$buildModelAt, "firstEvent"))
+        sim <- scheduleEvent(sim, start(sim), "spades_ws3", "buildModel", eventPriority = .first())
       sim <- scheduleEvent(sim, start(sim), "spades_ws3", "harvest")
       sim <- scheduleEvent(sim, start(sim), "spades_ws3", "grow")
       sim <- scheduleEvent(sim, P(sim)$.plotInitialTime, "spades_ws3", "plot")
       sim <- scheduleEvent(sim, P(sim)$.saveInitialTime, "spades_ws3", "save")
+    },
+    buildModel = {
+      sim <- buildForestModel(sim)
     },
     plot = {},
     save = {
@@ -86,8 +103,36 @@ doEvent.spades_ws3 = function(sim, eventTime, eventType) {
 ## event functions
 
 Init <- function(sim) {
+  if (!P(sim)$buildModelAt %in% c("init", "firstEvent"))
+    stop("spades_ws3: buildModelAt must be 'init' or 'firstEvent'")
+  if (identical(P(sim)$buildModelAt, "init")) sim <- buildForestModel(sim)
+  return(invisible(sim))
+}
+
+## Directory holding the working rasters (inventory_<year>.tif, projected_harvest_<year>.tif,
+## applied_harvest_<year>.tif), one subdirectory per basename.
+ws3WorkingDir <- function(sim) {
+  if (is.na(P(sim)$workingPath)) file.path(inputPath(sim), P(sim)$tif.path) else P(sim)$workingPath
+}
+
+## With a workingPath, copy each basename's inventory_init.tif from the input folder, where ws3
+## bootstraps the base-year inventory from it. Not a link: inputs may be read-only hard links.
+stageInitialInventory <- function(sim) {
+  if (is.na(P(sim)$workingPath)) return(invisible(NULL))
+  for (bn in P(sim)$basenames) {
+    dst <- file.path(ws3WorkingDir(sim), bn)
+    dir.create(dst, recursive = TRUE, showWarnings = FALSE)
+    src <- file.path(inputPath(sim), P(sim)$tif.path, bn, "inventory_init.tif")
+    if (!file.copy(src, file.path(dst, "inventory_init.tif"), overwrite = TRUE, copy.mode = FALSE))
+      stop("spades_ws3: could not copy ", src, " to ", dst)
+  }
+  invisible(NULL)
+}
+
+buildForestModel <- function(sim) {
     # Clean up any generated tif files from previous runs. This ensures that you have a clean slate each run:
   cleanupGeneratedTifs(sim)
+  stageInitialInventory(sim)
 
   # Prepare the python environment:
   if (is.null(P(sim)$basenames)) stop(paste("'basenames' parameter value not specified in", currentModule(sim)))
@@ -104,6 +149,8 @@ Init <- function(sim) {
 
   # Write other variables:
   py$dat_path<-inputPath(sim)   # data path for python code is the SpaDES /input directory
+  # working rasters: NULL keeps spadesws3_params.py's '<dat_path>/tif'
+  py$ws3_working_dir <- if (is.na(P(sim)$workingPath)) NULL else ws3WorkingDir(sim)
   py$output_path <- outputPath(sim)  # output path for saving fm checkpoints
   py$enable_debugpy <- P(sim)$enable.debugpy
 
@@ -137,13 +184,11 @@ plotFun <- function(sim) {
 updateAges <- function(sim, offset = 1) {
   year <- as.integer(time(sim) - start(sim) + P(sim)$base.year)
   files1 <- sapply(P(sim)$basenames,
-                   function(bn) file.path(inputPath(sim),
-                                          P(sim)$tif.path,
+                   function(bn) file.path(ws3WorkingDir(sim),
                                           bn,
                                           paste("inventory_", toString(year), ".tif", sep="")))
   files2 <- sapply(P(sim)$basenames,
-                   function(bn) file.path(inputPath(sim),
-                                          P(sim)$tif.path,
+                   function(bn) file.path(ws3WorkingDir(sim),
                                           bn,
                                           paste("inventory_", toString(year+offset), ".tif", sep="")))
 
@@ -154,7 +199,7 @@ updateAges <- function(sim, offset = 1) {
 
 
 inventoryFiles <- function(sim, year) {
-  stats::setNames(file.path(inputPath(sim), P(sim)$tif.path, P(sim)$basenames,
+  stats::setNames(file.path(ws3WorkingDir(sim), P(sim)$basenames,
                             paste0("inventory_", year, ".tif")),
                   P(sim)$basenames)
 }
@@ -167,7 +212,7 @@ applyAnnualHarvestSlice <- function(sim, year, invFiles, planningYear) {
   if (planningYear) mod$postPlan <- lapply(invFiles, function(f) terra::toMemory(terra::rast(f)))
   for (bn in names(invFiles)) {
     current <- if (planningYear) mod$prePlan[[bn]] else terra::toMemory(terra::rast(invFiles[[bn]]))
-    harvestFile <- file.path(inputPath(sim), P(sim)$tif.path, bn, paste0("projected_harvest_", year, ".tif"))
+    harvestFile <- file.path(ws3WorkingDir(sim), bn, paste0("projected_harvest_", year, ".tif"))
     # ws3 writes a raster for every year of the planned period, even with no harvest
     if (!file.exists(harvestFile))
       stop("spades_ws3: harvestTiming = 'annual': missing ", harvestFile)
@@ -188,15 +233,14 @@ applyAnnualHarvestSlice <- function(sim, year, invFiles, planningYear) {
 }
 
 inventoryFilesForYear <- function(sim, year) {
-  file.path(inputPath(sim), P(sim)$tif.path, P(sim)$basenames, paste0("inventory_", year, ".tif"))
+  file.path(ws3WorkingDir(sim), P(sim)$basenames, paste0("inventory_", year, ".tif"))
 }
 
 loadAges <- function(sim) {
 
   year <- as.integer(time(sim) - start(sim) + P(sim)$base.year)
   files <- sapply(P(sim)$basenames,
-                  function(bn) file.path(inputPath(sim),
-                                         P(sim)$tif.path,
+                  function(bn) file.path(ws3WorkingDir(sim),
                                          bn,
                                          paste("inventory_", toString(year), ".tif", sep="")))
 
@@ -272,7 +316,7 @@ cleanupGeneratedTifs <- function(sim) {
 
   # Loop through each basename
   for (bn in P(sim)$basenames) {
-    tif_dir <- file.path(inputPath(sim), P(sim)$tif.path, bn)
+    tif_dir <- file.path(ws3WorkingDir(sim), bn)
 
     if (dir.exists(tif_dir)) {
       # Find all files matching the patterns
