@@ -360,3 +360,51 @@ test_that("'..' through existing directories is resolved, and R and Python share
   sim <- SpaDES.core::spades(sim, debug = FALSE)
   expect_true(file.exists(file.path(expected, bn, "projected_harvest_2016.tif")))
 })
+
+## Fix round 3 regressions
+
+test_that("repeated names in a new working path are kept (outputs/run/run is not outputs/run)", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  py <- mockPython()
+  paths <- setupProjectDirs()
+  work <- file.path(paths$outputPath, "run", "run")
+  sim <- initEvents(ws3Sim(paths, workingPath = work))
+  expect_identical(resolvedWorkingDir(sim), work)
+  expect_identical(py$ws3_working_dir, work)
+  expect_true(file.exists(file.path(work, bn, "inventory_2015.tif")))
+  expect_false(file.exists(file.path(paths$outputPath, "run", bn)))
+  # and '.' components are dropped without losing the repetition
+  expect_identical(sim$.mods$spades_ws3$resolvePath(file.path(paths$outputPath, "a", ".", "a", "a")),
+                   file.path(paths$outputPath, "a", "a", "a"))
+})
+
+test_that("a missing nested basename below a symlink into the inputs is refused before staging", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  py <- mockPython()
+  paths <- setupProjectDirs()
+  nested <- file.path(paths$inputPath, "tif", "link", "unit")  # where staging copies from
+  dir.create(nested, recursive = TRUE)
+  file.copy(file.path(paths$inputPath, "tif", bn, "inventory_init.tif"), nested)
+  work <- file.path(paths$outputPath, "work")
+  dir.create(work)
+  file.symlink(paths$inputPath, file.path(work, "link"))
+  before <- filesUnder(paths$inputPath)
+  expect_error(initEvents(ws3Sim(paths, workingPath = work, basenames = "link/unit")), "inside inputPath")
+  expect_false(dir.exists(file.path(paths$inputPath, "unit")))
+  expect_identical(filesUnder(paths$inputPath), before)
+  expect_identical(py$nBuilt, 0L)
+})
+
+test_that("basenames containing '..' are refused when workingPath is set", {
+  skip_if_no_sim()
+  withr::local_options(spades.useRequire = FALSE)
+  py <- mockPython()
+  paths <- setupProjectDirs()
+  before <- filesUnder(paths$inputPath)
+  expect_error(initEvents(ws3Sim(paths, workingPath = file.path(paths$outputPath, "w"),
+                                 basenames = "../../inputs/tif/tsa99")), "basenames may not contain")
+  expect_identical(filesUnder(paths$inputPath), before)
+  expect_identical(py$nBuilt, 0L)
+})

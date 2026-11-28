@@ -141,7 +141,7 @@ resolvePath <- function(path) {
   if (".." %in% rest)
     stop("spades_ws3: workingPath (", orig, ") has '..' after a directory that does not exist; ",
          "give a path without '..' or create its directories first")
-  rest <- setdiff(rest, c(".", ""))
+  rest <- rest[!rest %in% c(".", "")]  # keeps order and repeated names
   path <- normalizePath(path, winslash = "/", mustWork = TRUE)
   if (length(rest)) path <- do.call(file.path, as.list(c(path, rest)))
   path
@@ -161,18 +161,24 @@ stopIfInsideInputs <- function(sim, dirs, inp) {
 ## or via symlinks: clean-up deletes generated rasters there, and inputs may be shared with other
 ## projects or replicates); create it; keep the one validated absolute path in
 ## mod$workingDirResolved for every later R and Python use. Runs before any clean-up or copy.
-## The check runs before the directory is created, so nothing is created inside the inputs, and
-## again on the OS-resolved path afterwards, with each existing basename subdirectory.
+## The working directory and every basename destination (which may be nested, e.g. "a/b", or
+## pass through a symlink) are checked before anything is created, through their deepest existing
+## ancestors, so nothing is created inside the inputs; then created, resolved by the OS and
+## checked again. No file is written until all of them pass.
 prepareWorkingDir <- function(sim) {
   mod$workingDirResolved <- NULL
   if (is.na(P(sim)$workingPath)) return(invisible(NULL))
+  bad <- vapply(strsplit(P(sim)$basenames, "[/\\\\]"), function(x) ".." %in% x, logical(1))
+  if (any(bad))
+    stop("spades_ws3: basenames may not contain '..' when workingPath is set: ",
+         paste(P(sim)$basenames[bad], collapse = ", "))
   inp <- normalizePath(inputPath(sim), winslash = "/", mustWork = TRUE)
   dir <- resolvePath(P(sim)$workingPath)
-  stopIfInsideInputs(sim, dir, inp)
-  dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+  bnDirs <- vapply(file.path(dir, P(sim)$basenames), resolvePath, "", USE.NAMES = FALSE)
+  stopIfInsideInputs(sim, c(dir, bnDirs), inp)
+  for (d in c(dir, bnDirs)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
   dir <- normalizePath(dir, winslash = "/", mustWork = TRUE)
-  bnDirs <- file.path(dir, P(sim)$basenames)
-  bnDirs <- normalizePath(bnDirs[file.exists(bnDirs)], winslash = "/", mustWork = TRUE)
+  bnDirs <- normalizePath(file.path(dir, P(sim)$basenames), winslash = "/", mustWork = TRUE)
   stopIfInsideInputs(sim, c(dir, bnDirs), inp)
   mod$workingDirResolved <- dir
   invisible(NULL)
