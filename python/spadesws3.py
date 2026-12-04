@@ -11,6 +11,30 @@ import ws3
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 
+def seed_rngs(seed, year):
+    """
+    Seed the random number generators ws3 draws from, from `seed` and `year`.
+
+    ws3's spatial disturbance allocator (ws3.spatial.ForestRaster, called by sda()) picks pixels and
+    blocks with numpy's global RandomState (np.random.choice, np.random.shuffle). Python's `random`
+    module is seeded too, for any code that uses it. Each (seed, year) pair gives its own stream,
+    so years differ from each other but repeat exactly from run to run.
+
+    Parameters
+    ----------
+    seed : int
+        Non-negative seed (the spades_ws3 'pythonSeed' parameter).
+    year : int
+        Simulation year (non-negative).
+    """
+    import random
+    seed, year = int(seed), int(year)
+    if seed < 0 or year < 0:
+        raise ValueError('seed_rngs: seed and year must be non-negative (got %d, %d)' % (seed, year))
+    np.random.seed([seed, year])
+    random.seed('%d-%d' % (seed, year))
+
+
 def read_basenames(path):
     return [line.lower().strip().split(' ')[0] 
         for line in open(path, 'r') if not line.startswith('#')]
@@ -184,7 +208,8 @@ def gen_scen(
     cflw_e_default=0.05,
     mask=None,
     mgmt_unit_theme=None,
-    workers=1
+    workers=1,
+    ordered_results=False
 ):
     workers = int(workers)
     """
@@ -224,6 +249,9 @@ def gen_scen(
         Theme index for per-management-unit decomposition.
     workers : int
         Number of CPU cores to use for problem generation.
+    ordered_results : bool
+        Multi-unit mode with workers > 1 only. False (default): the returned dict is filled in the
+        order the worker processes finish. True: in unit order, the same in every run.
 
     Returns
     -------
@@ -291,6 +319,8 @@ def gen_scen(
             for fut in as_completed(futures):
                 unit, problem = fut.result()
                 problems[unit] = problem
+        if ordered_results:
+            problems = {unit: problems[unit] for unit in unit_codes}
     else:
         for args in args_list:
             unit, problem = _build_unit_problem_task(args)
@@ -471,7 +501,7 @@ def compile_basecodes(hdt, basenames, theme_cols):
     basecodes = [list(bc2[i]) for i in range(len(theme_cols))]
     return basecodes
 
-def _solve_stage(fm, problems, stage_label, workers=1, warm_starts=None):
+def _solve_stage(fm, problems, stage_label, workers=1, warm_starts=None, ordered_results=False):
     workers = int(workers)
     """
     Solve one optimization stage for single or multi-unit problems in parallel if requested.
@@ -491,6 +521,9 @@ def _solve_stage(fm, problems, stage_label, workers=1, warm_starts=None):
             - For multi-unit: {unit_name: col_value_list}
             - For single-unit: list of col values
             - None to disable warm starts
+    ordered_results : bool, optional
+        Multi-unit parallel solves only. False (default): unit schedules are merged in the order the
+        worker processes finish. True: in unit order, the same in every run.
 
     Returns
     -------
@@ -518,10 +551,17 @@ def _solve_stage(fm, problems, stage_label, workers=1, warm_starts=None):
                 futures = {
                     executor.submit(_solve_unit_task_with_warm_start, args): args[1] for args in args_list
                 }
+                unit_schedules = {}
                 for fut in as_completed(futures):
                     unit, schedule = fut.result()
                     assert schedule
-                    schedules.extend(schedule)
+                    if ordered_results:
+                        unit_schedules[unit] = schedule
+                    else:
+                        schedules.extend(schedule)
+                for unit in units:
+                    if unit in unit_schedules:
+                        schedules.extend(unit_schedules[unit])
         else:
             # Serial solve
             for unit, prob in problems.items():
@@ -564,7 +604,8 @@ def schedule_harvest_optimize(
     p_max_hv={},
     mask=None,
     mgmt_unit_theme=None,
-    workers=1
+    workers=1,
+    ordered_results=False
 ):
     workers = int(workers)
     """
@@ -613,11 +654,13 @@ def schedule_harvest_optimize(
         name=scenario_name,
         util=util,
         mgmt_unit_theme=mgmt_unit_theme,
-        workers=workers
+        workers=workers,
+        ordered_results=ordered_results
     )
 
     schedules_stage1 = _solve_stage(
-        fm, p1, "schedule_harvest_optimize: stage 1", workers
+        fm, p1, "schedule_harvest_optimize: stage 1", workers,
+        ordered_results=ordered_results
     )
 
     # --- Build warm start vectors for Stage 2 ---
@@ -667,12 +710,14 @@ def schedule_harvest_optimize(
         obj_mode='min_ha',
         cgen_hv=cgen_hv,
         mgmt_unit_theme=mgmt_unit_theme,
-        workers=workers
+        workers=workers,
+        ordered_results=ordered_results
     )
 
     schedules_stage2 = _solve_stage(
         fm, p2, "schedule_harvest_optimize: stage 2", workers,
-        warm_starts=warm_starts
+        warm_starts=warm_starts,
+        ordered_results=ordered_results
     )
 
     # --- Reset and apply Stage 2 schedule ---

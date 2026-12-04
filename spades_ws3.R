@@ -52,6 +52,15 @@ defineModule(sim, list(
                           "reset since the plan (e.g. burned); counts go to harvestTimingStats and the",
                           "harvested pixels to applied_harvest_<year>.tif. Needs planning_period_freq equal",
                           "to the ws3 period length.")),
+    defineParameter("pythonSeed", "integer", NA_integer_, 0L, NA,
+                    paste("Seed for the random number generators ws3 uses in Python, which the R seed does",
+                          "not reach: ws3's spatial allocation of planned harvest picks pixels and blocks",
+                          "with numpy's global RandomState. NA (default): nothing is seeded, as before.",
+                          "Set (a non-negative integer): before each harvest event, numpy's global",
+                          "RandomState and Python's 'random' are seeded from (pythonSeed, year), so each",
+                          "year draws differently and a run with the same R seed and pythonSeed repeats",
+                          "exactly; with mgmt.unit.theme and workers > 1, unit results are also merged in",
+                          "unit order rather than the order worker processes finish.")),
     defineParameter(".useCache", "logical", FALSE, NA, NA, "Should this entire module be run with caching activated? This is generally intended for data-type modules, where stochasticity and time are not relevant")
   ),
   inputObjects = bind_rows(
@@ -340,6 +349,15 @@ loadAges <- function(sim) {
 
 
 
+## The 'pythonSeed' parameter as simulate_harvest()'s `seed`: NULL (None in Python, no seeding) when
+## NA, otherwise a single non-negative integer.
+pythonSeedArg <- function(pythonSeed) {
+  if (length(pythonSeed) == 0 || is.na(pythonSeed[1])) return(NULL)
+  if (length(pythonSeed) != 1 || pythonSeed < 0 || pythonSeed != round(pythonSeed))
+    stop("spades_ws3: pythonSeed must be NA or one non-negative integer")
+  as.integer(pythonSeed)
+}
+
 applyHarvest <- function(sim) {
   year <- as.integer(time(sim) - start(sim) + P(sim)$base.year)
   sim$fm$base_year <- year  # update the fm's base year to be the first year of its optimization
@@ -368,7 +386,8 @@ applyHarvest <- function(sim) {
                       mgmt_unit_theme = P(sim)$mgmt.unit.theme,
                       workers = P(sim)$workers,
                       save_fm = P(sim)$saveFM,
-                      tif_dir = ws3PythonTifDir(sim))  # this simulation's rasters, not the session's last
+                      tif_dir = ws3PythonTifDir(sim),  # this simulation's rasters, not the session's last
+                      seed = pythonSeedArg(P(sim)$pythonSeed))  # NULL (Python None) when NA: nothing seeded
 
   if (annual) sim <- applyAnnualHarvestSlice(sim, year, invFiles, planningYear)
 

@@ -46,7 +46,7 @@ from pathlib import Path
 import rasterio
 import shutil
 
-from spadesws3 import clean_shapefiles, rasterize_inventory, read_basenames, compile_basecodes, bootstrap_forestmodel, bootstrap_areas, schedule_harvest_optimize, schedule_harvest_areacontrol, sda
+from spadesws3 import clean_shapefiles, rasterize_inventory, read_basenames, compile_basecodes, bootstrap_forestmodel, bootstrap_areas, schedule_harvest_optimize, schedule_harvest_areacontrol, sda, seed_rngs
 
 # configure paths and global default variables
 if 'base_year' not in globals() or base_year is None:
@@ -209,13 +209,20 @@ def simulate_harvest(fm, basenames, year,
                      mgmt_unit_theme=None,
                      workers=1,
                      save_fm=None,
-                     tif_dir=None):
+                     tif_dir=None,
+                     seed=None):
     # tif_dir: this simulation's raster directory (R passes it on every call). Without it, the
     # module-level tif_path, which the last spadesws3_params.py run in this session set.
     if tif_dir is not None:
         tif_path = lambda bn: '%s/%s' % (tif_dir, bn)
     else:
         tif_path = globals()['tif_path']
+    # seed: the spades_ws3 'pythonSeed' parameter (None when it is NA). Set: seed the random number
+    # generators ws3 uses (its spatial allocation draws from numpy's global RandomState) from seed and
+    # year, and merge multi-unit parallel results in unit order, so runs repeat exactly.
+    # None (default): nothing is seeded or reordered.
+    if seed is not None:
+        seed_rngs(seed, year)
     # Check module-level save_fm (set by R via py$save_fm), then use parameter if provided
     try:
         import sys
@@ -254,7 +261,8 @@ def simulate_harvest(fm, basenames, year,
 
       if mode == 'optimize':
            schedule_harvest_optimize(fm, basenames, p_max_hv=target_scalefactors,
-                                     mgmt_unit_theme=mgmt_unit_theme, workers=workers)
+                                     mgmt_unit_theme=mgmt_unit_theme, workers=workers,
+                                     ordered_results=seed is not None)
           #profile_schedule_harvest_optimize(fm, basenames, target_scalefactors,
           #                                  mgmt_unit_theme, workers)
       elif mode == 'areacontrol':
